@@ -3,6 +3,10 @@
 #    그 실행의 AAB 하나만 받아 기록(패키지·버전·해시)과 대조합니다. 기존 cheonsu-release의 원본 읽기 토큰만 쓰며
 #    APK/OTA 서명 키는 이 job에 들어오지 않습니다. 비공개 원본의 코드는 실행하지 않습니다.
 # 2) sign: cheonsu-play-release Environment의 Play 업로드 키로만 서명합니다. 결과는 이 실행의 artifact로 남깁니다.
+# 3) publish (2026-12-03 소유자 선택 "GitHub 자동 업로드"): publish_track이 주어지면 서명한 AAB를 Google Play
+#    Developer API로 그 테스트 트랙에 올립니다. cheonsu-play-release의 PLAY_SERVICE_ACCOUNT_JSON(소유자가 넣는
+#    서비스 계정 키)만 씁니다. 키가 아직 없으면 업로드를 건너뛰고 서명한 AAB만 남깁니다.
+#    비공개 원본의 play-release-dispatch.yml이 소유자의 공식 배포마다 트랙 alpha로 요청합니다.
 # 기존 APK/OTA 서명·게시(free-sign-release.yml)와 업데이트 채널은 건드리지 않습니다.
 name: Play sign AAB
 run-name: play-sign/${{ inputs.source_run_id }}
@@ -13,6 +17,11 @@ on:
         description: 'cheonsu-source의 Play unsigned AAB 성공 run ID'
         type: string
         required: true
+      publish_track:
+        description: '비워 두면 서명만. 트랙 이름(예: alpha)을 쓰면 서명한 AAB를 그 Play 테스트 트랙에 올림'
+        type: string
+        required: false
+        default: ''
 permissions:
   contents: read
   actions: read
@@ -30,11 +39,13 @@ jobs:
         env:
           SOURCE_READ_TOKEN: ${{ secrets.SOURCE_ARTIFACT_READ_TOKEN }}
           SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+          PUBLISH_TRACK: ${{ inputs.publish_track }}
         shell: bash
         run: |
           set -euo pipefail
           set +x
           [[ "$SOURCE_RUN_ID" =~ ^[0-9]{1,20}$ ]] || { echo 'run ID 형식이 다릅니다.'; exit 1; }
+          [[ -z "$PUBLISH_TRACK" || "$PUBLISH_TRACK" =~ ^[a-z][a-z0-9_-]{0,49}$ ]] || { echo 'Play 트랙 이름 형식이 다릅니다.'; exit 1; }
           [ -n "${SOURCE_READ_TOKEN:-}" ] || { echo '원본 읽기 자격증명이 없습니다.'; exit 1; }
           WORK="$RUNNER_TEMP/play-verify"; mkdir -p "$WORK/out"
           api() { curl -fsS --proto '=https' --max-time 60 -H "Authorization: Bearer $SOURCE_READ_TOKEN" -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' "https://api.github.com/repos/h0623-dev/cheonsu-source$1"; }
@@ -50,14 +61,15 @@ jobs:
           const repo = read('repo.json'), run = read('run.json'), main = read('main.json'), list = read('artifacts.json');
           must(repo.id === 1248868923 && repo.full_name === 'h0623-dev/cheonsu-source' && repo.private === true, '원본 저장소 신원이 다릅니다.');
           must(run.repository?.id === 1248868923 && run.head_repository?.id === 1248868923, '다른 저장소의 실행입니다.');
-          must(run.path === '.github/workflows/play-aab-build.yml' && run.event === 'workflow_dispatch' && run.head_branch === 'main', 'Play unsigned AAB의 main 수동 실행만 받습니다.');
+          // 소유자의 main 수동 실행, 또는 소유자의 공식 빌드 성공 뒤 자동으로 돈 실행(workflow_run)만 받습니다.
+          must(run.path === '.github/workflows/play-aab-build.yml' && ['workflow_dispatch', 'workflow_run'].includes(run.event) && run.head_branch === 'main', 'Play unsigned AAB의 main 실행만 받습니다.');
           must(run.status === 'completed' && run.conclusion === 'success', '성공으로 끝난 실행만 받습니다.');
           must(run.actor?.login === 'h0623-dev' && run.triggering_actor?.login === 'h0623-dev', '소유자가 실행한 빌드만 받습니다.');
           must(/^[a-f0-9]{40}$/.test(run.head_sha) && /^[a-f0-9]{40}$/.test(main.object?.sha || ''), 'SHA 형식이 다릅니다.');
           const name = `cheonsu-play-aab-unsigned-${run.id}-${run.run_attempt}`;
           const matches = (list.artifacts || []).filter(item => item.name === name);
           must(matches.length === 1 && !matches[0].expired && matches[0].size_in_bytes > 0 && matches[0].size_in_bytes < 700_000_000, `artifact ${name} 하나가 필요합니다.`);
-          fs.writeFileSync(`${dir}/facts.env`, `HEAD_SHA=${run.head_sha}\nMAIN_SHA=${main.object.sha}\nARTIFACT_ID=${matches[0].id}\nRUN_ATTEMPT=${run.run_attempt}\n`);
+          fs.writeFileSync(`${dir}/facts.env`, `HEAD_SHA=${run.head_sha}\nMAIN_SHA=${main.object.sha}\nARTIFACT_ID=${matches[0].id}\nRUN_ATTEMPT=${run.run_attempt}\nRUN_EVENT=${run.event}\n`);
           NODE
           source "$WORK/facts.env"
           # 빌드한 커밋이 지금 main의 조상(또는 같음)이어야 합니다.
@@ -87,13 +99,32 @@ jobs:
           const must = (ok, message) => { if (!ok) { console.error(message); process.exit(1); } };
           must(record.kind === 'cheonsu-play-unsigned-aab' && record.signed === false, '서명 전 AAB 기록이 아닙니다.');
           must(record.package === 'com.steey.cheonsu', `Play 패키지가 다릅니다: ${record.package}`);
-          must(record.sourceRepository === 'h0623-dev/cheonsu-source' && record.sourceSha === facts.HEAD_SHA && String(record.runId) === process.env.SOURCE_RUN_ID && String(record.runAttempt) === facts.RUN_ATTEMPT, '기록의 출처가 실행과 다릅니다.');
+          must(record.sourceRepository === 'h0623-dev/cheonsu-source' && /^[a-f0-9]{40}$/.test(record.sourceSha || '') && String(record.runId) === process.env.SOURCE_RUN_ID && String(record.runAttempt) === facts.RUN_ATTEMPT, '기록의 출처가 실행과 다릅니다.');
+          if (facts.RUN_EVENT === 'workflow_dispatch') {
+            must(record.sourceSha === facts.HEAD_SHA, '수동 실행의 기록 커밋이 실행 커밋과 다릅니다.');
+          } else {
+            // 자동 실행은 main이 그 뒤에 움직여도 공식 빌드가 검사한 커밋을 그대로 만듭니다. 그 공식 빌드를 확인합니다.
+            must(record.trigger === 'release' && Number.isSafeInteger(record.sourceBuildRunId) && record.sourceBuildRunId > 0, '자동 실행 기록에 공식 빌드 run이 없습니다.');
+            const response = await fetch(`https://api.github.com/repos/h0623-dev/cheonsu-source/actions/runs/${record.sourceBuildRunId}`, { redirect: 'error', signal: AbortSignal.timeout(30000),
+              headers: { Authorization: `Bearer ${process.env.SOURCE_READ_TOKEN}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' } });
+            must(response.ok, `공식 빌드 run을 읽지 못했습니다: HTTP ${response.status}`);
+            const build = await response.json();
+            must(build.repository?.id === 1248868923 && build.head_repository?.id === 1248868923 && build.path === '.github/workflows/private-unsigned-release.yml' && build.event === 'push' && build.head_branch === 'main', '공식 main 빌드가 아닙니다.');
+            must(build.status === 'completed' && build.conclusion === 'success' && build.head_sha === record.sourceSha, '성공한 공식 빌드의 커밋과 다릅니다.');
+            must(build.actor?.login === 'h0623-dev' && build.triggering_actor?.login === 'h0623-dev', '소유자가 올린 공식 빌드만 받습니다.');
+          }
+          if (record.notes !== undefined) must(Array.isArray(record.notes) && record.notes.length <= 8 && record.notes.every(note => typeof note === 'string' && note.length > 0 && note.length <= 500), '패치 노트 기록 형식이 다릅니다.');
+          fs.appendFileSync(`${dir}/facts.env`, `SOURCE_SHA=${record.sourceSha}\n`);
           must(/^[0-9]+\.[0-9]+\.[0-9]+$/.test(record.versionName) && Number.isSafeInteger(record.versionCode) && record.versionCode > 0, '버전 기록이 다릅니다.');
           must(record.file === `cheonsu-play-${record.versionName}-unsigned.aab`, '파일 이름이 기록과 다릅니다.');
           const bytes = fs.readFileSync(`${dir}/out/${record.file}`);
           must(bytes.length === record.bytes && crypto.createHash('sha256').update(bytes).digest('hex') === record.sha256, 'AAB 크기·해시가 기록과 다릅니다.');
-          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### 원본 확인\n- run ${process.env.SOURCE_RUN_ID}, SHA \`${facts.HEAD_SHA}\`\n- ${record.package} ${record.versionName} / ${record.versionCode}, ${record.bytes} 바이트\n`);
+          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### 원본 확인\n- run ${process.env.SOURCE_RUN_ID} (${facts.RUN_EVENT === 'workflow_run' ? `공식 빌드 ${record.sourceBuildRunId} 뒤 자동` : '수동'}), SHA \`${record.sourceSha}\`\n- ${record.package} ${record.versionName} / ${record.versionCode}, ${record.bytes} 바이트\n`);
           NODE
+          # 기록의 커밋도 지금 main의 조상(또는 같음)이어야 합니다.
+          SOURCE_SHA="$(sed -n 's/^SOURCE_SHA=//p' "$WORK/facts.env")"
+          STATUS="$(api "/compare/$SOURCE_SHA...$MAIN_SHA" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).status))')"
+          [[ "$STATUS" == identical || "$STATUS" == ahead ]] || { echo "기록 커밋이 현재 main에 없습니다 ($STATUS)."; exit 1; }
           echo "PLAY_VERIFY_DIR=$WORK/out" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -108,6 +139,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: cheonsu-play-release
+    outputs:
+      package: ${{ steps.sign.outputs.package }}
+      version_code: ${{ steps.sign.outputs.version_code }}
+      version_name: ${{ steps.sign.outputs.version_name }}
+      sha256: ${{ steps.sign.outputs.sha256 }}
+      notes_b64: ${{ steps.sign.outputs.notes_b64 }}
+      artifact: ${{ steps.sign.outputs.artifact }}
     steps:
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
@@ -126,6 +164,7 @@ jobs:
           python3 -I -c "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); n=sorted(z.namelist()); assert len(n)==2 and 'cheonsu-play-aab.json' in n, n; z.extractall(sys.argv[2])" "$WORK/verified.zip" "$WORK/in"
           echo "PLAY_SIGN_DIR=$WORK" >> "$GITHUB_ENV"
       - name: Sign with the Play upload key only
+        id: sign
         env:
           PLAY_UPLOAD_KEYSTORE_B64: ${{ secrets.PLAY_UPLOAD_KEYSTORE_B64 }}
           PLAY_UPLOAD_STORE_PASSWORD: ${{ secrets.PLAY_UPLOAD_STORE_PASSWORD }}
@@ -162,6 +201,14 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           echo "PLAY_SIGNED_FILE=$SIGNED" >> "$GITHUB_ENV"
           echo "PLAY_SIGNED_NAME=cheonsu-play-$VERSION-signed-$GITHUB_RUN_ID" >> "$GITHUB_ENV"
+          {
+            echo "package=$(node -p "require('$RECORD').package")"
+            echo "version_code=$(node -p "require('$RECORD').versionCode")"
+            echo "version_name=$VERSION"
+            echo "sha256=$SHA"
+            echo "notes_b64=$(node -p "Buffer.from(JSON.stringify(require('$RECORD').notes || [])).toString('base64')")"
+            echo "artifact=cheonsu-play-$VERSION-signed-$GITHUB_RUN_ID"
+          } >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ env.PLAY_SIGNED_NAME }}
@@ -169,3 +216,153 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
+  publish:
+    needs: sign
+    if: github.repository == 'h0623-dev/cheonsu' && github.ref == 'refs/heads/main' && inputs.publish_track != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: cheonsu-play-release
+    steps:
+      - name: Take the signed AAB from this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT: ${{ needs.sign.outputs.artifact }}
+          EXPECTED_SHA: ${{ needs.sign.outputs.sha256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT" =~ ^cheonsu-play-[0-9]+\.[0-9]+\.[0-9]+-signed-[0-9]+$ && "$EXPECTED_SHA" =~ ^[a-f0-9]{64}$ ]] || { echo '서명 결과 정보가 다릅니다.'; exit 1; }
+          WORK="$RUNNER_TEMP/play-publish"; mkdir -p "$WORK/in"
+          ID="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq ".artifacts[] | select(.name == \"$ARTIFACT\") | .id")"
+          [[ "$ID" =~ ^[0-9]+$ ]] || { echo '서명한 AAB를 찾지 못했습니다.'; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ID/zip" > "$WORK/signed.zip"
+          python3 -I -c "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); n=z.namelist(); assert len(n)==1 and n[0].endswith('.aab') and '/' not in n[0], n; z.extractall(sys.argv[2])" "$WORK/signed.zip" "$WORK/in"
+          AAB="$(ls "$WORK"/in/*.aab)"
+          [ "$(sha256sum "$AAB" | cut -d' ' -f1)" = "$EXPECTED_SHA" ] || { echo '서명한 AAB 해시가 다릅니다.'; exit 1; }
+          echo "PLAY_PUBLISH_AAB=$AAB" >> "$GITHUB_ENV"
+      - name: Upload to the Play testing track with the service account
+        env:
+          PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          PLAY_TRACK: ${{ inputs.publish_track }}
+          PLAY_PACKAGE: ${{ needs.sign.outputs.package }}
+          PLAY_VERSION_CODE: ${{ needs.sign.outputs.version_code }}
+          PLAY_VERSION_NAME: ${{ needs.sign.outputs.version_name }}
+          PLAY_SHA256: ${{ needs.sign.outputs.sha256 }}
+          PLAY_NOTES_B64: ${{ needs.sign.outputs.notes_b64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +x
+          ulimit -c 0
+          umask 077
+          if [ -z "${PLAY_SERVICE_ACCOUNT_JSON:-}" ]; then
+            { echo '### Play 업로드 건너뜀'; echo '`cheonsu-play-release`에 `PLAY_SERVICE_ACCOUNT_JSON`(Play 업로드용 서비스 계정 키)이 아직 없습니다. 서명한 AAB는 이 실행의 Artifacts에 있습니다.'; } >> "$GITHUB_STEP_SUMMARY"
+            echo '::notice::Play 서비스 계정 키가 없어 업로드를 건너뜁니다. 서명한 AAB는 Artifacts에 있습니다.'
+            exit 0
+          fi
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs'; import crypto from 'node:crypto'; import path from 'node:path'; import { spawnSync } from 'node:child_process';
+          const env = process.env;
+          const must = (ok, message) => { if (!ok) throw new Error(message); };
+          const summary = lines => fs.appendFileSync(env.GITHUB_STEP_SUMMARY, `${lines.join('\n')}\n`);
+          // Known Play API refusals, explained for the owner. Raw API text follows in parentheses.
+          const hint = detail => /already been used/i.test(detail) ? ' → 이 버전 코드는 Play에 이미 있습니다. android/gradle.properties의 cheonsuPlayVersionOffset을 1 올려 다시 만듭니다.'
+            : /has not been used|is disabled|SERVICE_DISABLED/i.test(detail) ? ' → Google Cloud에서 Google Play Android Developer API를 사용 설정해야 합니다.'
+            : /permission|PERMISSION_DENIED|caller does not have/i.test(detail) ? ' → Play Console 사용자 및 권한에서 서비스 계정에 이 앱의 "테스트 트랙에 출시" 권한을 줘야 합니다(초대 직후에는 반영까지 몇 시간 걸릴 수 있음).'
+            : /invalid_grant|invalid_client|Invalid JWT/i.test(detail) ? ' → 서비스 계정 키가 맞지 않거나 삭제됐습니다. 새 키를 만들어 PLAY_SERVICE_ACCOUNT_JSON을 바꿉니다.'
+            : '';
+          let edit = null, committed = false, token = '';
+          const base = `https://androidpublisher.googleapis.com/androidpublisher/v3/applications/${env.PLAY_PACKAGE}`;
+          const call = async (method, suffix, body) => {
+            const response = await fetch(base + suffix, { method, redirect: 'error', signal: AbortSignal.timeout(120000),
+              headers: { Authorization: `Bearer ${token}`, ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined });
+            const text = await response.text();
+            let json = {}; try { json = text ? JSON.parse(text) : {}; } catch {}
+            if (!response.ok) {
+              const detail = String(json.error?.message || text).slice(0, 400);
+              const error = new Error(`Play API ${method} ${suffix.split('?')[0]}: HTTP ${response.status}${hint(detail)} (${detail})`);
+              error.detail = detail;
+              throw error;
+            }
+            return json;
+          };
+          try {
+            must(env.PLAY_PACKAGE === 'com.steey.cheonsu', 'Play 패키지가 다릅니다.');
+            must(/^[a-z][a-z0-9_-]{0,49}$/.test(env.PLAY_TRACK), 'Play 트랙 이름 형식이 다릅니다.');
+            must(/^[0-9]{1,9}$/.test(env.PLAY_VERSION_CODE) && /^[0-9]+\.[0-9]+\.[0-9]+$/.test(env.PLAY_VERSION_NAME) && /^[a-f0-9]{64}$/.test(env.PLAY_SHA256), '버전 정보가 다릅니다.');
+            const versionCode = Number(env.PLAY_VERSION_CODE);
+            const notes = JSON.parse(Buffer.from(env.PLAY_NOTES_B64 || 'W10=', 'base64').toString('utf8'));
+            must(Array.isArray(notes) && notes.length <= 8 && notes.every(note => typeof note === 'string'), '패치 노트 형식이 다릅니다.');
+            let key = null;
+            try { key = JSON.parse(env.PLAY_SERVICE_ACCOUNT_JSON); } catch { throw new Error('PLAY_SERVICE_ACCOUNT_JSON이 JSON이 아닙니다. Google Cloud에서 받은 키 파일 내용을 그대로 넣습니다.'); }
+            delete env.PLAY_SERVICE_ACCOUNT_JSON;
+            must(key?.type === 'service_account' && /^[^@\s]+@[^@\s]+\.iam\.gserviceaccount\.com$/.test(key.client_email || '') && /BEGIN PRIVATE KEY/.test(key.private_key || ''), '서비스 계정 키 형식이 다릅니다(type service_account, client_email, private_key 필요).');
+            // OAuth 2.0 service account grant: a short RS256 assertion exchanged for a one-hour access token.
+            const tokenUrl = 'https://oauth2.googleapis.com/token';
+            const now = Math.floor(Date.now() / 1000);
+            const part = value => Buffer.from(JSON.stringify(value)).toString('base64url');
+            const unsigned = `${part({ alg: 'RS256', typ: 'JWT' })}.${part({ iss: key.client_email, scope: 'https://www.googleapis.com/auth/androidpublisher', aud: tokenUrl, iat: now, exp: now + 3600 })}`;
+            const assertion = `${unsigned}.${crypto.sign('RSA-SHA256', Buffer.from(unsigned), key.private_key).toString('base64url')}`;
+            key = null;
+            const granted = await fetch(tokenUrl, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(30000),
+              headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion }) });
+            const grant = await granted.json().catch(() => ({}));
+            if (!granted.ok || typeof grant.access_token !== 'string') {
+              const detail = `${grant.error || ''} ${grant.error_description || ''}`.trim();
+              throw new Error(`Google 인증 실패: HTTP ${granted.status}${hint(detail)} (${detail})`);
+            }
+            token = grant.access_token;
+            edit = await call('POST', '/edits', {});
+            must(typeof edit.id === 'string' && /^[A-Za-z0-9_-]{1,200}$/.test(edit.id), 'Play 편집을 열지 못했습니다.');
+            const tracks = ((await call('GET', `/edits/${edit.id}/tracks`)).tracks || []).map(item => item.track);
+            must(tracks.includes(env.PLAY_TRACK), `Play Console에 '${env.PLAY_TRACK}' 트랙이 없습니다. 있는 트랙: ${tracks.join(', ')}`);
+            // Resumable upload: the session is opened with fetch, the ~330 MB bundle is streamed by curl.
+            const size = fs.statSync(env.PLAY_PUBLISH_AAB).size;
+            const opened = await fetch(`https://androidpublisher.googleapis.com/upload/androidpublisher/v3/applications/${env.PLAY_PACKAGE}/edits/${edit.id}/bundles?uploadType=resumable`, {
+              method: 'POST', redirect: 'error', signal: AbortSignal.timeout(60000),
+              headers: { Authorization: `Bearer ${token}`, 'X-Upload-Content-Type': 'application/octet-stream', 'X-Upload-Content-Length': String(size), 'Content-Length': '0' } });
+            if (!opened.ok) { const detail = (await opened.text()).slice(0, 400); throw new Error(`AAB 업로드 시작 실패: HTTP ${opened.status}${hint(detail)} (${detail})`); }
+            const session = opened.headers.get('location') || '';
+            must(session.startsWith('https://androidpublisher.googleapis.com/'), '업로드 주소를 받지 못했습니다.');
+            const headers = path.join(env.RUNNER_TEMP, `play-upload-headers-${process.pid}`);
+            const answer = path.join(env.RUNNER_TEMP, `play-upload-answer-${process.pid}.json`);
+            fs.writeFileSync(headers, `Authorization: Bearer ${token}\nContent-Type: application/octet-stream\n`, { mode: 0o600 });
+            const sent = spawnSync('curl', ['-sS', '--proto', '=https', '--max-time', '3000', '-X', 'PUT', '-H', `@${headers}`, '--upload-file', env.PLAY_PUBLISH_AAB, '-o', answer, '-w', '%{http_code}', session], { encoding: 'utf8' });
+            fs.rmSync(headers, { force: true });
+            must(sent.status === 0, `AAB 전송 실패: ${String(sent.stderr).slice(0, 300)}`);
+            const replyText = fs.existsSync(answer) ? fs.readFileSync(answer, 'utf8') : '';
+            fs.rmSync(answer, { force: true });
+            let reply = {}; try { reply = JSON.parse(replyText); } catch {}
+            if (!['200', '201'].includes(sent.stdout.trim())) {
+              const detail = String(reply.error?.message || replyText).slice(0, 400);
+              throw new Error(`AAB 업로드 거부: HTTP ${sent.stdout.trim()}${hint(detail)} (${detail})`);
+            }
+            must(reply.versionCode === versionCode, `Play가 받은 버전 코드(${reply.versionCode})가 기록(${versionCode})과 다릅니다.`);
+            must(!reply.sha256 || reply.sha256 === env.PLAY_SHA256, 'Play가 받은 AAB 해시가 서명한 파일과 다릅니다.');
+            // Play allows 500 characters of release notes per language; keep whole lines from the top.
+            const lines = [];
+            for (const note of notes) { if ([...lines, `• ${note}`].join('\n').length > 500) break; lines.push(`• ${note}`); }
+            const text = lines.join('\n');
+            await call('PUT', `/edits/${edit.id}/tracks/${env.PLAY_TRACK}`, { track: env.PLAY_TRACK, releases: [{
+              name: `${env.PLAY_VERSION_NAME} (${versionCode})`, versionCodes: [String(versionCode)], status: 'completed',
+              ...(text ? { releaseNotes: [{ language: 'ko-KR', text }] } : {}) }] });
+            let heldForOwner = false;
+            try { await call('POST', `/edits/${edit.id}:commit`); }
+            catch (error) {
+              if (!/changesNotSentForReview/i.test(error.detail || '')) throw error;
+              await call('POST', `/edits/${edit.id}:commit?changesNotSentForReview=true`);
+              heldForOwner = true;
+            }
+            committed = true;
+            summary(['### Play 업로드', `- 트랙 \`${env.PLAY_TRACK}\`에 ${env.PLAY_VERSION_NAME} (${versionCode}) 올림, 패치 노트 ${lines.length}줄(ko-KR)`,
+              heldForOwner ? '- Play가 이 변경을 자동으로 검토에 보내지 않았습니다. Play Console → 게시 개요에서 "검토를 위해 변경사항 보내기"를 눌러야 합니다.'
+                : '- Google 검토를 거쳐 테스터에게 나갑니다. 관리형 게시가 켜져 있으면 검토 뒤 Play Console → 게시 개요에서 "게시"를 눌러야 합니다.']);
+            console.log(`Play ${env.PLAY_TRACK} 트랙에 ${env.PLAY_VERSION_NAME} (${versionCode})를 올렸습니다.${heldForOwner ? ' 검토 요청은 Play Console에서 직접 보내야 합니다.' : ''}`);
+          } catch (error) {
+            summary(['### Play 업로드 실패', `- ${error.message}`, '- 서명한 AAB는 이 실행의 Artifacts에 있어 직접 올릴 수도 있습니다.']);
+            console.error(error.message);
+            process.exitCode = 1;
+          } finally {
+            if (edit?.id && !committed && token) await fetch(`${base}/edits/${edit.id}`, { method: 'DELETE', headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(30000) }).catch(() => {});
+          }
+          NODE
