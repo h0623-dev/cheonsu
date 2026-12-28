@@ -32,7 +32,7 @@ jobs:
     timeout-minutes: 45
     environment: cheonsu-release
     env:
-      CONTROL_SOURCE_REVISION: 881d7fa34ce7e0c3a88ccef3d812f25961bb03d7
+      CONTROL_SOURCE_REVISION: 49a49e3e19c269dea6ef049192d022e9459a781a
       # Created inside the protected management workflow only after finalize.
       # The requester/publisher credentials cannot write Environment Secrets.
       CHEONSU_FREE_RELEASE_ACTIVATION: ${{ secrets.CHEONSU_FREE_RELEASE_ACTIVATION }}
