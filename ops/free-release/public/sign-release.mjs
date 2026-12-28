@@ -83,7 +83,8 @@ async function validateApkIdentity(apk, metadata, identity, tools, env) {
   const firstLine = badging.split('\n')[0];
   const details = firstLine.match(/^package: name='([^']+)' versionCode='([0-9]+)' versionName='([^']+)'/);
   requireRelease(details && details[1] === identity.androidPackageId && Number(details[2]) === metadata.nativeVersionCode && details[3] === metadata.version, 'APK의 실제 package·버전이 전달 메타데이터와 다릅니다.');
-  requireRelease(/^application-debuggable\s*$/m.test(badging), '기존 동작을 유지하는 debug variant APK만 허용합니다.');
+  // 2026-12-28: the direct-install APK keeps its debug variant name but must refuse debugger access.
+  requireRelease(!/^application-debuggable\s*$/m.test(badging), '디버그 접속이 열린 APK는 서명하지 않습니다.');
 }
 
 async function outputDirectory(env) {
