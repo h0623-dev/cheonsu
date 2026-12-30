@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "version": "1.99.224",
+  "sourceSha": "1df0289c55b652708490e4fb9abb8d3f442441a1",
+  "nativeVersionCode": 423,
+  "minNativeVersion": 421,
+  "maxNativeVersion": 423,
+  "files": [
+    {
+      "name": "cheonsu_1.99.224_ota.zip",
+      "size": 331171373,
+      "sha256": "640f3e5c01a59edcf35c64e0d73ef46b8aaa63da0cadcb09f6aa29ac5ce8cde0"
+    },
+    {
+      "name": "cheonsu_1.99.224_update_debug.apk",
+      "size": 338245814,
+      "sha256": "9f93136fbd5f442c8788b896f29d4ab91ad93aa7d323570574447fe8287e813b"
+    }
+  ]
+}
